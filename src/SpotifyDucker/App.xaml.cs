@@ -1,5 +1,7 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using SpotifyDucker.Audio;
@@ -16,10 +18,16 @@ public partial class App : System.Windows.Application
     private DuckerEngine? _engine;
     private TrayIconService? _trayIcon;
     private MainWindow? _mainWindow;
+    private int _uiUpdatePending;
+    private long _lastUiDispatchTick;
     private bool _isExiting;
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // Use software rendering (0 MB GPU VRAM / zero Direct3D9 GPU contexts)
+        // so we NEVER conflict with Premiere Pro, DaVinci Resolve, After Effects, or CapCut!
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 
@@ -53,14 +61,7 @@ public partial class App : System.Windows.Application
             _mainWindow = new MainWindow(_engine, _trayIcon, ExitApplication);
             MainWindow = _mainWindow;
 
-            _engine.StateUpdated += snapshot =>
-            {
-                Dispatcher.BeginInvoke(() =>
-                {
-                    _trayIcon?.UpdateState(snapshot);
-                    _mainWindow?.UpdateFromSnapshot(snapshot);
-                });
-            };
+            _engine.StateUpdated += OnEngineStateUpdated;
 
             SystemEvents.SessionEnding += OnSessionEnding;
 
@@ -73,7 +74,6 @@ public partial class App : System.Windows.Application
             }
             else
             {
-                // Ensure HWND is created so global hotkey registers even when started minimized
                 _mainWindow.EnsureInitializedForHotkey();
             }
         }
@@ -87,6 +87,36 @@ public partial class App : System.Windows.Application
                 MessageBoxImage.Error);
             ExitApplication();
         }
+    }
+
+    private void OnEngineStateUpdated(DuckerStateSnapshot snapshot)
+    {
+        if (_isExiting) return;
+
+        // Throttle UI refreshes (~16 FPS) and never pile up queued Dispatcher frames
+        long now = Environment.TickCount64;
+        if (now - _lastUiDispatchTick < 60)
+            return;
+
+        if (Interlocked.CompareExchange(ref _uiUpdatePending, 1, 0) != 0)
+            return;
+
+        _lastUiDispatchTick = now;
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            try
+            {
+                if (_isExiting) return;
+                var latest = _engine?.LatestSnapshot ?? snapshot;
+                _trayIcon?.UpdateState(latest);
+                _mainWindow?.UpdateFromSnapshot(latest);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _uiUpdatePending, 0);
+            }
+        }));
     }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
@@ -135,8 +165,6 @@ public partial class App : System.Windows.Application
             _mainWindow.WindowState = WindowState.Normal;
         }
         _mainWindow.Activate();
-        _mainWindow.Topmost = true;
-        _mainWindow.Topmost = false;
         _mainWindow.Focus();
     }
 
