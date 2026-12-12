@@ -1,0 +1,20 @@
+# .NET / Visual Studio build outputs
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.cache
+
+# Publish / logs / temp
+publish/
+*.log
+*.tmp
+.dotnet-cli/
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
