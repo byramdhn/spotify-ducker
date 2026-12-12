@@ -71,7 +71,7 @@ public sealed class AppSettings
         new() { ProcessPattern = "AvidMediaComposer", DisplayName = "Avid Media Composer", Enabled = true, IsDefaultPreset = true },
         new() { ProcessPattern = "HitFilm*", DisplayName = "HitFilm", Enabled = true, IsDefaultPreset = true },
         new() { ProcessPattern = "Camtasia*", DisplayName = "Camtasia", Enabled = true, IsDefaultPreset = true },
-        new() { ProcessPattern = "obs64", DisplayName = "OBS Studio", Enabled = true, IsDefaultPreset = true },
+        new() { ProcessPattern = "obs64", DisplayName = "OBS Studio", Enabled = false, IsDefaultPreset = true },
         new() { ProcessPattern = "vlc", DisplayName = "VLC Media Player", Enabled = true, IsDefaultPreset = true }
     ];
 

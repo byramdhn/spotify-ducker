@@ -1,15 +1,17 @@
 using SpotifyDucker.Models;
+using SpotifyDucker.Services;
 
 namespace SpotifyDucker.Audio;
 
 /// <summary>
 /// Core real-time ducking and auto-pause state machine.
-/// Runs on a background loop (25ms tick) or deterministically via Tick(deltaMs) in unit tests.
+/// Runs on a background loop (50ms tick) or deterministically via Tick(deltaMs) in unit tests.
 /// </summary>
 public sealed class DuckerEngine : IDisposable
 {
     private readonly IAudioSessionBackend _audioBackend;
     private readonly ISpotifyMediaController _mediaController;
+    private readonly IDuckRecoveryStore? _recoveryStore;
     private readonly object _lock = new();
 
     private AppSettings _settings;
@@ -22,6 +24,12 @@ public sealed class DuckerEngine : IDisposable
     private float _fadeTargetVolume = 1.0f;
     private double _fadeElapsedMs;
     private double _fadeDurationMs;
+    private bool _lastSetVolumeSucceeded;
+
+    // Crash / reboot / Spotify-exit recovery tracking
+    private DuckRecoveryState? _pendingRecovery;
+    private bool _hasSavedRecovery;
+    private float _savedRecoveryDuckedVolume = -1f;
 
     // Trigger & hold timing
     private double _triggerConfirmMs;
@@ -43,11 +51,23 @@ public sealed class DuckerEngine : IDisposable
 
     public DuckerStateSnapshot LatestSnapshot { get; private set; }
 
-    public DuckerEngine(IAudioSessionBackend audioBackend, ISpotifyMediaController mediaController, AppSettings settings)
+    public DuckerEngine(
+        IAudioSessionBackend audioBackend,
+        ISpotifyMediaController mediaController,
+        AppSettings settings,
+        IDuckRecoveryStore? recoveryStore = null)
     {
         _audioBackend = audioBackend;
         _mediaController = mediaController;
         _settings = settings;
+        _recoveryStore = recoveryStore;
+        _pendingRecovery = recoveryStore?.Load();
+        if (_pendingRecovery is not null)
+        {
+            _normalVolume = _pendingRecovery.NormalVolume;
+            _hasSavedRecovery = true;
+            _savedRecoveryDuckedVolume = _pendingRecovery.DuckedVolume;
+        }
         _phase = settings.IsEnabled ? DuckerPhase.Idle : DuckerPhase.Disabled;
         LatestSnapshot = new DuckerStateSnapshot(
             Phase: _phase,
@@ -55,7 +75,7 @@ public sealed class DuckerEngine : IDisposable
             Mode: settings.Mode,
             SpotifyDetected: false,
             SpotifyCurrentVolume: 1f,
-            SpotifyNormalVolume: 1f,
+            SpotifyNormalVolume: _normalVolume,
             SpotifyPeakLevel: 0f,
             EditorPeakLevel: 0f,
             TriggerAppName: null,
@@ -163,17 +183,41 @@ public sealed class DuckerEngine : IDisposable
         RestoreSpotifyImmediately();
     }
 
-    public void RestoreSpotifyImmediately()
+    public void RestoreSpotifyImmediately(bool forceFullIfStuck = false)
     {
         lock (_lock)
         {
-            bool shouldRestoreVol = _phase is DuckerPhase.DuckingOut or DuckerPhase.Ducked or DuckerPhase.Holding or DuckerPhase.FadingIn or DuckerPhase.Paused;
+            if (_pendingRecovery is not null && _pendingRecovery.NormalVolume > _normalVolume)
+            {
+                _normalVolume = _pendingRecovery.NormalVolume;
+            }
+
+            if (forceFullIfStuck && _normalVolume <= (float)_settings.DuckVolume + 0.02f)
+            {
+                _normalVolume = 1.0f;
+            }
+
+            bool shouldRestoreVol = forceFullIfStuck
+                || _hasSavedRecovery
+                || _pendingRecovery is not null
+                || _phase is DuckerPhase.DuckingOut or DuckerPhase.Ducked or DuckerPhase.Holding or DuckerPhase.FadingIn or DuckerPhase.Paused;
+
             if (shouldRestoreVol || Math.Abs(_currentAppliedVolume - _normalVolume) > 0.01f)
             {
                 if (_normalVolume > 0.001f)
                 {
-                    _audioBackend.SetSpotifyVolume(_normalVolume);
-                    _currentAppliedVolume = _normalVolume;
+                    bool restored = _audioBackend.SetSpotifyVolume(_normalVolume);
+                    _lastSetVolumeSucceeded = restored;
+                    if (restored)
+                    {
+                        _currentAppliedVolume = _normalVolume;
+                        ClearRecoveryState();
+                    }
+                    else if (_hasSavedRecovery && _pendingRecovery is null)
+                    {
+                        // Spotify was already closed (e.g. Windows shutdown race); keep recovery on disk for next launch!
+                        _pendingRecovery = new DuckRecoveryState(_normalVolume, Math.Max(0f, _savedRecoveryDuckedVolume));
+                    }
                 }
             }
 
@@ -203,8 +247,9 @@ public sealed class DuckerEngine : IDisposable
 
         lock (_lock)
         {
-            // Aggregate Spotify sessions
+            // Aggregate Spotify sessions (prefer Active sessions over stale Inactive sessions on other devices)
             bool spotifyDetected = false;
+            bool spotifyActiveVolSeen = false;
             float spotifyVolume = _normalVolume;
             float spotifyPeak = 0f;
             bool spotifySessionActive = false;
@@ -224,8 +269,14 @@ public sealed class DuckerEngine : IDisposable
                     {
                         spotifyVolume = s.Volume;
                         spotifyDetected = true;
+                        spotifyActiveVolSeen = s.IsActive;
                     }
-                    else
+                    else if (s.IsActive && !spotifyActiveVolSeen)
+                    {
+                        spotifyVolume = s.Volume;
+                        spotifyActiveVolSeen = true;
+                    }
+                    else if (s.IsActive == spotifyActiveVolSeen)
                     {
                         spotifyVolume = Math.Max(spotifyVolume, s.Volume);
                     }
@@ -263,8 +314,15 @@ public sealed class DuckerEngine : IDisposable
                 _phase = DuckerPhase.Disabled;
                 if (spotifyDetected)
                 {
-                    _normalVolume = spotifyVolume;
-                    _currentAppliedVolume = spotifyVolume;
+                    if (_pendingRecovery is not null)
+                    {
+                        TryApplyPendingRecovery(ref spotifyVolume, editorPlaying: false);
+                    }
+                    else
+                    {
+                        _normalVolume = spotifyVolume;
+                        _currentAppliedVolume = spotifyVolume;
+                    }
                 }
 
                 return BuildSnapshot(spotifyDetected, spotifyVolume, spotifyPeak, maxWatchedPeak, null, runningByProc);
@@ -298,11 +356,19 @@ public sealed class DuckerEngine : IDisposable
                     goto case DuckerPhase.Idle;
 
                 case DuckerPhase.Idle:
-                    // Always track the user's current manual Spotify volume while idle!
+                    // Recover Spotify volume first if a previous reboot/crash/exit left it stuck ducked
                     if (spotifyDetected)
                     {
-                        _normalVolume = spotifyVolume;
-                        _currentAppliedVolume = spotifyVolume;
+                        if (_pendingRecovery is not null)
+                        {
+                            TryApplyPendingRecovery(ref spotifyVolume, editorPlaying);
+                        }
+                        else
+                        {
+                            // Always track the user's current manual Spotify volume while idle!
+                            _normalVolume = spotifyVolume;
+                            _currentAppliedVolume = spotifyVolume;
+                        }
                     }
 
                     if (editorPlaying)
@@ -342,12 +408,17 @@ public sealed class DuckerEngine : IDisposable
                     if (editorPlaying)
                     {
                         _holdElapsedMs = 0;
-                        // Keep Spotify at effective duck level if a new Spotify session appeared
+                        // Keep Spotify at effective duck level if a new Spotify session appeared or DuckVolume changed
                         float target = EffectiveDuckTarget();
                         if (spotifyDetected && Math.Abs(spotifyVolume - target) > 0.02f)
                         {
-                            _audioBackend.SetSpotifyVolume(target);
-                            _currentAppliedVolume = target;
+                            PersistRecoveryIfLowering(target);
+                            bool applied = _audioBackend.SetSpotifyVolume(target);
+                            _lastSetVolumeSucceeded = applied;
+                            if (applied)
+                            {
+                                _currentAppliedVolume = target;
+                            }
                         }
                     }
                     else
@@ -399,7 +470,17 @@ public sealed class DuckerEngine : IDisposable
                         {
                             if (spotifyDetected)
                             {
-                                _audioBackend.SetSpotifyVolume(_normalVolume);
+                                bool restored = _audioBackend.SetSpotifyVolume(_normalVolume);
+                                _lastSetVolumeSucceeded = restored;
+                                if (restored)
+                                {
+                                    ClearRecoveryState();
+                                }
+                            }
+                            else if (_hasSavedRecovery)
+                            {
+                                // Spotify closed while ducked; defer restoration until Spotify reopens
+                                _pendingRecovery = new DuckRecoveryState(_normalVolume, Math.Max(0f, _savedRecoveryDuckedVolume));
                             }
                             _currentAppliedVolume = _normalVolume;
                             _lastTriggerApp = null;
@@ -410,7 +491,7 @@ public sealed class DuckerEngine : IDisposable
             }
 
             float displaySpotifyVol = spotifyDetected
-                ? (_phase is DuckerPhase.DuckingOut or DuckerPhase.Ducked or DuckerPhase.FadingIn ? _currentAppliedVolume : spotifyVolume)
+                ? (_phase is DuckerPhase.DuckingOut or DuckerPhase.FadingIn && _lastSetVolumeSucceeded ? _currentAppliedVolume : spotifyVolume)
                 : _currentAppliedVolume;
 
             return BuildSnapshot(spotifyDetected, displaySpotifyVol, spotifyPeak, maxWatchedPeak, _lastTriggerApp, runningByProc);
@@ -454,12 +535,22 @@ public sealed class DuckerEngine : IDisposable
             _pendingPauseAfterFade = false;
         }
 
-        StartFade(from: _normalVolume, to: EffectiveDuckTarget(), durationMs: _settings.FadeOutMs);
+        float target = EffectiveDuckTarget();
+        if (spotifyDetected)
+        {
+            PersistRecoveryIfLowering(target);
+        }
+
+        float fadeFrom = Math.Min(_normalVolume, _currentAppliedVolume);
+        StartFade(from: fadeFrom, to: target, durationMs: _settings.FadeOutMs);
         _phase = DuckerPhase.DuckingOut;
         if (spotifyDetected && _fadeDurationMs <= 1)
         {
-            _audioBackend.SetSpotifyVolume(_fadeTargetVolume);
-            _currentAppliedVolume = _fadeTargetVolume;
+            _lastSetVolumeSucceeded = _audioBackend.SetSpotifyVolume(_fadeTargetVolume);
+            if (_lastSetVolumeSucceeded)
+            {
+                _currentAppliedVolume = _fadeTargetVolume;
+            }
         }
     }
 
@@ -473,12 +564,21 @@ public sealed class DuckerEngine : IDisposable
         }
 
         _pendingPauseAfterFade = _settings.Mode == DuckerMode.FadeAndPause;
-        StartFade(from: _currentAppliedVolume, to: EffectiveDuckTarget(), durationMs: _settings.FadeOutMs);
+        float target = EffectiveDuckTarget();
+        if (spotifyDetected)
+        {
+            PersistRecoveryIfLowering(target);
+        }
+
+        StartFade(from: _currentAppliedVolume, to: target, durationMs: _settings.FadeOutMs);
         _phase = DuckerPhase.DuckingOut;
         if (spotifyDetected && _fadeDurationMs <= 1)
         {
-            _audioBackend.SetSpotifyVolume(_fadeTargetVolume);
-            _currentAppliedVolume = _fadeTargetVolume;
+            _lastSetVolumeSucceeded = _audioBackend.SetSpotifyVolume(_fadeTargetVolume);
+            if (_lastSetVolumeSucceeded)
+            {
+                _currentAppliedVolume = _fadeTargetVolume;
+            }
         }
     }
 
@@ -517,10 +617,15 @@ public sealed class DuckerEngine : IDisposable
             else
             {
                 // We never paused Spotify (it was already paused by user); ensure volume is normal
-                if (spotifyDetected && Math.Abs(_currentAppliedVolume - _normalVolume) > 0.01f)
+                if (spotifyDetected && (Math.Abs(_currentAppliedVolume - _normalVolume) > 0.01f || _hasSavedRecovery))
                 {
-                    _audioBackend.SetSpotifyVolume(_normalVolume);
-                    _currentAppliedVolume = _normalVolume;
+                    bool restored = _audioBackend.SetSpotifyVolume(_normalVolume);
+                    _lastSetVolumeSucceeded = restored;
+                    if (restored)
+                    {
+                        _currentAppliedVolume = _normalVolume;
+                        ClearRecoveryState();
+                    }
                 }
                 _lastTriggerApp = null;
                 _phase = DuckerPhase.Idle;
@@ -581,8 +686,71 @@ public sealed class DuckerEngine : IDisposable
 
         if (spotifyDetected)
         {
-            _audioBackend.SetSpotifyVolume(_currentAppliedVolume);
+            if (_phase == DuckerPhase.DuckingOut)
+            {
+                PersistRecoveryIfLowering(_fadeTargetVolume);
+            }
+            _lastSetVolumeSucceeded = _audioBackend.SetSpotifyVolume(_currentAppliedVolume);
         }
+    }
+
+    private void TryApplyPendingRecovery(ref float spotifyVolume, bool editorPlaying)
+    {
+        if (_pendingRecovery is null) return;
+
+        var rec = _pendingRecovery;
+        bool appearsStuckLow = spotifyVolume <= rec.DuckedVolume + 0.05f && spotifyVolume < rec.NormalVolume - 0.03f;
+        if (!appearsStuckLow)
+        {
+            // User already raised Spotify's volume manually before relaunch
+            _normalVolume = spotifyVolume;
+            _currentAppliedVolume = spotifyVolume;
+            ClearRecoveryState();
+            return;
+        }
+
+        _normalVolume = rec.NormalVolume;
+
+        if (editorPlaying)
+        {
+            // Another watched app is already playing at startup: keep Spotify quiet now,
+            // but preserve NormalVolume & recovery file so it restores fully when the app stops!
+            _currentAppliedVolume = spotifyVolume;
+            _pendingRecovery = null;
+            _hasSavedRecovery = true;
+            _savedRecoveryDuckedVolume = rec.DuckedVolume;
+            return;
+        }
+
+        bool restored = _audioBackend.SetSpotifyVolume(rec.NormalVolume);
+        _lastSetVolumeSucceeded = restored;
+        if (restored)
+        {
+            spotifyVolume = rec.NormalVolume;
+            _currentAppliedVolume = rec.NormalVolume;
+            ClearRecoveryState();
+        }
+    }
+
+    private void PersistRecoveryIfLowering(float targetVolume)
+    {
+        if (_normalVolume <= targetVolume + 0.01f)
+            return;
+
+        if (!_hasSavedRecovery || Math.Abs(_savedRecoveryDuckedVolume - targetVolume) > 0.01f)
+        {
+            _hasSavedRecovery = true;
+            _savedRecoveryDuckedVolume = targetVolume;
+            _recoveryStore?.Save(new DuckRecoveryState(_normalVolume, targetVolume));
+        }
+    }
+
+    private void ClearRecoveryState()
+    {
+        _pendingRecovery = null;
+        _hasSavedRecovery = false;
+        _savedRecoveryDuckedVolume = -1f;
+        _recoveryStore?.Clear();
     }
 
     private DuckerStateSnapshot BuildSnapshot(

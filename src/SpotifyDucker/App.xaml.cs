@@ -50,7 +50,8 @@ public partial class App : System.Windows.Application
             var settings = AppSettings.Load();
             var audioBackend = new WasapiAudioBackend();
             var mediaController = new WindowsSpotifyMediaController();
-            _engine = new DuckerEngine(audioBackend, mediaController, settings);
+            var recoveryStore = new FileDuckRecoveryStore();
+            _engine = new DuckerEngine(audioBackend, mediaController, settings, recoveryStore);
 
             _trayIcon = new TrayIconService();
             _trayIcon.OpenRequested += () => Dispatcher.BeginInvoke(ShowMainWindow);

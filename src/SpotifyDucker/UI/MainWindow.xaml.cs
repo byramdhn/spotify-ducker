@@ -172,6 +172,9 @@ public partial class MainWindow : Window
         if (!IsVisible) return;
 
         bool isActing = snap.Phase is DuckerPhase.DuckingOut or DuckerPhase.Ducked or DuckerPhase.Paused or DuckerPhase.Holding or DuckerPhase.FadingIn;
+        bool isMixerAlreadyLow = snap.Mode == DuckerMode.SmoothDuck
+            && snap.SpotifyDetected
+            && snap.SpotifyNormalVolume <= _engine.Settings.DuckVolume + 0.02;
 
         if (!snap.IsEnabled)
         {
@@ -183,7 +186,9 @@ public partial class MainWindow : Window
         {
             StatusDot.Fill = BrushAmber;
             StatusCard.BorderBrush = BrushAmber;
-            StatusTitleText.Text = $"Ducking · {snap.TriggerAppName ?? "Editor"}";
+            StatusTitleText.Text = isMixerAlreadyLow
+                ? $"Spotify mixer low ({Math.Round(snap.SpotifyNormalVolume * 100):0}%)"
+                : $"Ducking · {snap.TriggerAppName ?? "Editor"}";
         }
         else if (snap.Phase == DuckerPhase.Paused)
         {
@@ -247,12 +252,16 @@ public partial class MainWindow : Window
             if (snap.SpotifyDetected)
             {
                 int curPct = (int)Math.Round(snap.SpotifyCurrentVolume * 100);
-                SpotifyVolText.Text = $"Spotify: {curPct}%";
-                SpotifyVolText.Foreground = isActing ? BrushAmber : BrushGreen;
+                SpotifyVolText.Text = isMixerAlreadyLow ? $"Spotify: {curPct}% (low)" : $"Spotify: {curPct}%";
+                SpotifyVolText.ToolTip = isMixerAlreadyLow
+                    ? "Spotify's Windows Volume Mixer is already at or below your Duck Volume. Open Advanced → Restore to reset to 100%."
+                    : null;
+                SpotifyVolText.Foreground = (isActing || isMixerAlreadyLow) ? BrushAmber : BrushGreen;
             }
             else
             {
                 SpotifyVolText.Text = "Spotify: --";
+                SpotifyVolText.ToolTip = null;
                 SpotifyVolText.Foreground = BrushMuted;
             }
         }
@@ -649,7 +658,7 @@ public partial class MainWindow : Window
 
     private void RestoreNowBtn_Click(object sender, RoutedEventArgs e)
     {
-        _engine.RestoreSpotifyImmediately();
+        _engine.RestoreSpotifyImmediately(forceFullIfStuck: true);
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)

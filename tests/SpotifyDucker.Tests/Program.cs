@@ -6,6 +6,17 @@ using SpotifyDucker.UI;
 
 namespace SpotifyDucker.Tests;
 
+internal sealed class InMemoryRecoveryStore : IDuckRecoveryStore
+{
+    public DuckRecoveryState? State { get; set; }
+    public int SaveCount { get; private set; }
+    public int ClearCount { get; private set; }
+
+    public DuckRecoveryState? Load() => State;
+    public void Save(DuckRecoveryState state) { State = state; SaveCount++; }
+    public void Clear() { State = null; ClearCount++; }
+}
+
 internal sealed class FakeAudioBackend : IAudioSessionBackend
 {
     public float SpotifyVolume { get; set; } = 0.80f;
@@ -104,6 +115,10 @@ internal static class Program
         RunTest("AutoPause does NOT start Spotify if user had Spotify paused beforehand", TestAutoPauseRespectsManualPause);
         RunTest("FadeAndPause fades down, pauses, then resumes and fades back in", TestFadeAndPauseLifecycle);
         RunTest("Disabling mid-duck immediately restores Spotify volume and resumes if paused", TestDisableRestoresImmediately);
+        RunTest("Reboot/crash recovery restores Spotify volume automatically when stuck ducked", TestRebootRecoveryWhenIdle);
+        RunTest("Reboot recovery while editor already playing avoids spike and restores after", TestRebootRecoveryWhileEditorPlaying);
+        RunTest("Spotify closing mid-duck preserves recovery until Spotify reopens", TestSpotifyClosedMidDuckRecoversOnReopen);
+        RunTest("Restore button with forceFullIfStuck lifts stuck ducked volume to 100%", TestForceRestoreUnsticksLowVolume);
         RunTest("Watched app matching supports editor presets, wildcards, .exe stripping, and custom apps", TestWatchedAppMatching);
         RunTest("Settings JSON save and load round-trip preserves values", TestSettingsPersistence);
         RunTest("WPF App resources & MainWindow construct cleanly on STA thread", TestWpfMainWindowStartup);
@@ -331,6 +346,96 @@ internal static class Program
 
         engine.UpdateSettings(s => s.IsEnabled = false, save: false);
         Assert(Math.Abs(audio.SpotifyVolume - 0.85f) < 0.01f, $"Expected immediate volume restore to 0.85, got {audio.SpotifyVolume}");
+    }
+
+    private static void TestRebootRecoveryWhenIdle()
+    {
+        var recovery = new InMemoryRecoveryStore();
+        var settings = new AppSettings { Mode = DuckerMode.SmoothDuck, DuckVolume = 0.25, FadeOutMs = 50, HoldDelayMs = 200, FadeInMs = 100 };
+
+        // Session 1: Spotify starts at 85%, editor triggers ducking to 25%, then sudden reboot (no clean restore)
+        var audio1 = new FakeAudioBackend { SpotifyVolume = 0.85f };
+        var media1 = new FakeSpotifyMediaController();
+        var engine1 = new DuckerEngine(audio1, media1, settings, recovery);
+        engine1.Tick(25);
+        audio1.EditorPeak = 0.30f;
+        for (int i = 0; i < 4; i++) engine1.Tick(25);
+        Assert(Math.Abs(audio1.SpotifyVolume - 0.25f) < 0.01f, $"Expected ducked volume 0.25, got {audio1.SpotifyVolume}");
+        Assert(recovery.State is not null, "Recovery state should be persisted while ducked");
+        Assert(Math.Abs(recovery.State!.NormalVolume - 0.85f) < 0.01f, "Saved NormalVolume mismatch");
+
+        // Session 2 (after reboot): Windows restored Spotify's mixer volume to stuck 25%, no editor playing
+        var audio2 = new FakeAudioBackend { SpotifyVolume = 0.25f, EditorPeak = 0.0f };
+        var media2 = new FakeSpotifyMediaController();
+        using var engine2 = new DuckerEngine(audio2, media2, settings, recovery);
+        var snap = engine2.Tick(25);
+
+        Assert(Math.Abs(audio2.SpotifyVolume - 0.85f) < 0.01f, $"Expected automatic post-reboot restore to 0.85, got {audio2.SpotifyVolume}");
+        Assert(Math.Abs(snap.SpotifyNormalVolume - 0.85f) < 0.01f, $"Expected NormalVolume 0.85, got {snap.SpotifyNormalVolume}");
+        Assert(recovery.State is null, "Recovery state should be cleared after successful restore");
+    }
+
+    private static void TestRebootRecoveryWhileEditorPlaying()
+    {
+        var recovery = new InMemoryRecoveryStore { State = new DuckRecoveryState(0.90f, 0.25f) };
+        var settings = new AppSettings { Mode = DuckerMode.SmoothDuck, DuckVolume = 0.25, FadeOutMs = 100, HoldDelayMs = 150, FadeInMs = 100 };
+
+        // After reboot: Spotify stuck at 25%, Chrome/editor ALREADY playing on Tick 1
+        var audio = new FakeAudioBackend { SpotifyVolume = 0.25f, EditorPeak = 0.30f };
+        var media = new FakeSpotifyMediaController();
+        using var engine = new DuckerEngine(audio, media, settings, recovery);
+
+        for (int i = 0; i < 6; i++) engine.Tick(25);
+        // Must NOT have spiked above 0.26 while editor is playing
+        Assert(audio.AppliedSpotifyVolumes.All(v => v <= 0.26f), "Spotify spiked louder during startup while editor was playing!");
+        Assert(engine.LatestSnapshot.Phase == DuckerPhase.Ducked, $"Expected Ducked, got {engine.LatestSnapshot.Phase}");
+
+        // Editor stops -> should restore all the way back to 0.90 (NOT 0.25!)
+        audio.EditorPeak = 0.0f;
+        for (int i = 0; i < 20; i++) engine.Tick(25);
+        Assert(engine.LatestSnapshot.Phase == DuckerPhase.Idle, $"Expected Idle, got {engine.LatestSnapshot.Phase}");
+        Assert(Math.Abs(audio.SpotifyVolume - 0.90f) < 0.01f, $"Expected full restore to 0.90, got {audio.SpotifyVolume}");
+        Assert(recovery.State is null, "Recovery state should be cleared once fully restored");
+    }
+
+    private static void TestSpotifyClosedMidDuckRecoversOnReopen()
+    {
+        var recovery = new InMemoryRecoveryStore();
+        var settings = new AppSettings { Mode = DuckerMode.SmoothDuck, DuckVolume = 0.25, FadeOutMs = 50, HoldDelayMs = 100, FadeInMs = 100 };
+        var audio = new FakeAudioBackend { SpotifyVolume = 0.80f };
+        var media = new FakeSpotifyMediaController();
+        using var engine = new DuckerEngine(audio, media, settings, recovery);
+
+        engine.Tick(25);
+        audio.EditorPeak = 0.35f;
+        for (int i = 0; i < 4; i++) engine.Tick(25);
+        Assert(Math.Abs(audio.SpotifyVolume - 0.25f) < 0.01f, "Should be ducked");
+
+        // Spotify closes BEFORE editor stops (or before shutdown restore)
+        audio.SpotifyPresent = false;
+        audio.EditorPeak = 0.0f;
+        for (int i = 0; i < 15; i++) engine.Tick(25);
+        Assert(engine.LatestSnapshot.Phase == DuckerPhase.Idle, "Should return to Idle");
+        Assert(recovery.State is not null, "Recovery state must remain persisted when Spotify wasn't present to restore!");
+
+        // Spotify reopens later at Windows-saved 25% -> automatically restores to 80%!
+        audio.SpotifyPresent = true;
+        audio.SpotifyVolume = 0.25f;
+        engine.Tick(25);
+        Assert(Math.Abs(audio.SpotifyVolume - 0.80f) < 0.01f, $"Expected auto-restore to 0.80 on reopen, got {audio.SpotifyVolume}");
+        Assert(recovery.State is null, "Recovery state should be cleared after reopen restore");
+    }
+
+    private static void TestForceRestoreUnsticksLowVolume()
+    {
+        var settings = new AppSettings { Mode = DuckerMode.SmoothDuck, DuckVolume = 0.25 };
+        var audio = new FakeAudioBackend { SpotifyVolume = 0.25f };
+        var media = new FakeSpotifyMediaController();
+        using var engine = new DuckerEngine(audio, media, settings);
+
+        engine.Tick(25); // Idle captures stuck 0.25
+        engine.RestoreSpotifyImmediately(forceFullIfStuck: true);
+        Assert(Math.Abs(audio.SpotifyVolume - 1.0f) < 0.01f, $"Expected force restore to 1.0, got {audio.SpotifyVolume}");
     }
 
     private static void TestWatchedAppMatching()

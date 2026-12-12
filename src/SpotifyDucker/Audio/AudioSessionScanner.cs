@@ -220,6 +220,12 @@ public sealed class WasapiAudioBackend : IAudioSessionBackend
                             if (ctrl is not IAudioSessionControl2 ctrl2)
                                 continue;
 
+                            if (ctrl2.IsSystemSoundsSession() == 0)
+                                continue;
+
+                            if (ctrl2.GetState(out AudioSessionState state) != 0 || state == AudioSessionState.Expired)
+                                continue;
+
                             ctrl2.GetProcessId(out uint pidUint);
                             int pid = (int)pidUint;
                             if (pid <= 0)
