@@ -60,7 +60,7 @@ public sealed class AppSettings
         new() { ProcessPattern = "Adobe Audition", DisplayName = "Adobe Audition", Enabled = true, IsDefaultPreset = true },
         new() { ProcessPattern = "Adobe Media Encoder", DisplayName = "Adobe Media Encoder", Enabled = true, IsDefaultPreset = true },
         new() { ProcessPattern = "Resolve", DisplayName = "DaVinci Resolve", Enabled = true, IsDefaultPreset = true },
-        new() { ProcessPattern = "CapCut", DisplayName = "CapCut Desktop", Enabled = true, IsDefaultPreset = true },
+        new() { ProcessPattern = "CapCut*", DisplayName = "CapCut Desktop", Enabled = true, IsDefaultPreset = true },
         new() { ProcessPattern = "vegas*", DisplayName = "VEGAS Pro", Enabled = true, IsDefaultPreset = true },
         new() { ProcessPattern = "Wondershare Filmora*", DisplayName = "Wondershare Filmora", Enabled = true, IsDefaultPreset = true },
         new() { ProcessPattern = "Filmora*", DisplayName = "Filmora", Enabled = true, IsDefaultPreset = true },

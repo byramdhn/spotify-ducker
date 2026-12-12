@@ -118,7 +118,7 @@ public sealed class DuckerEngine : IDisposable
 
         _loopTask = Task.Run(async () =>
         {
-            const int tickMs = 25;
+            const int tickMs = 50;
             long lastTick = Environment.TickCount64;
 
             while (!token.IsCancellationRequested)

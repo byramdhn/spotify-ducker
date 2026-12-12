@@ -346,15 +346,23 @@ public sealed class WasapiAudioBackend : IAudioSessionBackend
     private string ResolveProcessName(int pid, string? sessionIdentifier = null)
     {
         long now = Environment.TickCount64;
-        if (_processNameCache.TryGetValue(pid, out var cached) && now - cached.Tick < 4000)
+        if (_processNameCache.TryGetValue(pid, out var cached) && now - cached.Tick < 10_000)
         {
             return cached.Name;
         }
 
-        // Tier 1: QueryFullProcessImageName with PROCESS_QUERY_LIMITED_INFORMATION (works even for elevated Admin editors!)
-        string name = QueryProcessNameLimited(pid);
+        // Tier 1: Extract .exe name directly from WASAPI session identifier (zero OpenProcess calls!)
+        string name = string.IsNullOrEmpty(sessionIdentifier)
+            ? string.Empty
+            : ExtractExeNameFromSessionId(sessionIdentifier);
 
-        // Tier 2: Managed Process API fallback
+        // Tier 2: QueryFullProcessImageName with PROCESS_QUERY_LIMITED_INFORMATION (works for elevated editors)
+        if (string.IsNullOrEmpty(name))
+        {
+            name = QueryProcessNameLimited(pid);
+        }
+
+        // Tier 3: Managed Process API fallback
         if (string.IsNullOrEmpty(name))
         {
             try
@@ -365,12 +373,6 @@ public sealed class WasapiAudioBackend : IAudioSessionBackend
             catch
             {
             }
-        }
-
-        // Tier 3: Extract .exe name directly from WASAPI session identifier string
-        if (string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(sessionIdentifier))
-        {
-            name = ExtractExeNameFromSessionId(sessionIdentifier);
         }
 
         if (!string.IsNullOrEmpty(name))
