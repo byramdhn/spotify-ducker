@@ -1,6 +1,8 @@
 using System.IO;
 using SpotifyDucker.Audio;
 using SpotifyDucker.Models;
+using SpotifyDucker.Services;
+using SpotifyDucker.UI;
 
 namespace SpotifyDucker.Tests;
 
@@ -104,6 +106,7 @@ internal static class Program
         RunTest("Disabling mid-duck immediately restores Spotify volume and resumes if paused", TestDisableRestoresImmediately);
         RunTest("Watched app matching supports editor presets, wildcards, .exe stripping, and custom apps", TestWatchedAppMatching);
         RunTest("Settings JSON save and load round-trip preserves values", TestSettingsPersistence);
+        RunTest("WPF App resources & MainWindow construct cleanly on STA thread", TestWpfMainWindowStartup);
         RunTest("Live Windows WASAPI + GSMTC OS integration probe (no crashes/COM leaks)", TestLiveWindowsIntegration);
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
@@ -381,6 +384,47 @@ internal static class Program
         {
             if (File.Exists(tempFile)) File.Delete(tempFile);
         }
+    }
+
+    private static void TestWpfMainWindowStartup()
+    {
+        Exception? uiError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                // Load App.xaml resources just like the real executable does
+                var app = new App();
+                app.InitializeComponent();
+
+                var audio = new FakeAudioBackend();
+                var media = new FakeSpotifyMediaController();
+                var settings = new AppSettings();
+                using var engine = new DuckerEngine(audio, media, settings);
+                using var tray = new TrayIconService();
+
+                var win = new MainWindow(engine, tray, () => { });
+                win.ShowActivated = false;
+                win.Left = -10000; // offscreen for automated test
+                win.Top = -10000;
+                win.Show();
+                win.UpdateLayout();
+                var snap = engine.Tick(25);
+                win.UpdateFromSnapshot(snap);
+                tray.UpdateState(snap);
+                win.PrepareForExit();
+                win.Close();
+            }
+            catch (Exception ex)
+            {
+                uiError = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert(thread.Join(10_000), "WPF startup smoke test timed out");
+        if (uiError is not null)
+            throw new Exception($"WPF startup failed: {uiError}");
     }
 
     private static void TestLiveWindowsIntegration()

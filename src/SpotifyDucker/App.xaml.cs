@@ -1,4 +1,6 @@
+using System.IO;
 using System.Windows;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using SpotifyDucker.Audio;
 using SpotifyDucker.Models;
@@ -18,56 +20,106 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        base.OnStartup(e);
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 
-        _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
-        if (!createdNew)
+        try
         {
-            System.Windows.MessageBox.Show(
-                "Spotify Ducker is already running in your system tray.",
-                "Spotify Ducker",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
-            Shutdown();
-            return;
-        }
+            base.OnStartup(e);
 
-        var settings = AppSettings.Load();
-        var audioBackend = new WasapiAudioBackend();
-        var mediaController = new WindowsSpotifyMediaController();
-        _engine = new DuckerEngine(audioBackend, mediaController, settings);
-
-        _trayIcon = new TrayIconService();
-        _trayIcon.OpenRequested += () => Dispatcher.BeginInvoke(ShowMainWindow);
-        _trayIcon.ToggleEnabledRequested += () => Dispatcher.BeginInvoke(ToggleDuckerEnabled);
-        _trayIcon.ModeChangeRequested += mode => Dispatcher.BeginInvoke(() => ChangeMode(mode));
-        _trayIcon.ExitRequested += () => Dispatcher.BeginInvoke(ExitApplication);
-
-        _mainWindow = new MainWindow(_engine, _trayIcon, ExitApplication);
-        MainWindow = _mainWindow;
-
-        _engine.StateUpdated += snapshot =>
-        {
-            Dispatcher.BeginInvoke(() =>
+            _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
+            if (!createdNew)
             {
-                _trayIcon?.UpdateState(snapshot);
-                _mainWindow?.UpdateFromSnapshot(snapshot);
-            });
-        };
+                System.Windows.MessageBox.Show(
+                    "Spotify Ducker is already running in your system tray.",
+                    "Spotify Ducker",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                Shutdown();
+                return;
+            }
 
-        SystemEvents.SessionEnding += OnSessionEnding;
+            var settings = AppSettings.Load();
+            var audioBackend = new WasapiAudioBackend();
+            var mediaController = new WindowsSpotifyMediaController();
+            _engine = new DuckerEngine(audioBackend, mediaController, settings);
 
-        _engine.Start();
+            _trayIcon = new TrayIconService();
+            _trayIcon.OpenRequested += () => Dispatcher.BeginInvoke(ShowMainWindow);
+            _trayIcon.ToggleEnabledRequested += () => Dispatcher.BeginInvoke(ToggleDuckerEnabled);
+            _trayIcon.ModeChangeRequested += mode => Dispatcher.BeginInvoke(() => ChangeMode(mode));
+            _trayIcon.ExitRequested += () => Dispatcher.BeginInvoke(ExitApplication);
 
-        bool startMinimized = settings.StartMinimized || e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-        if (!startMinimized)
-        {
-            ShowMainWindow();
+            _mainWindow = new MainWindow(_engine, _trayIcon, ExitApplication);
+            MainWindow = _mainWindow;
+
+            _engine.StateUpdated += snapshot =>
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _trayIcon?.UpdateState(snapshot);
+                    _mainWindow?.UpdateFromSnapshot(snapshot);
+                });
+            };
+
+            SystemEvents.SessionEnding += OnSessionEnding;
+
+            _engine.Start();
+
+            bool startMinimized = settings.StartMinimized || e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
+            if (!startMinimized)
+            {
+                ShowMainWindow();
+            }
+            else
+            {
+                // Ensure HWND is created so global hotkey registers even when started minimized
+                _mainWindow.EnsureInitializedForHotkey();
+            }
         }
-        else
+        catch (Exception ex)
         {
-            // Ensure HWND is created so global hotkey registers even when started minimized
-            _mainWindow.EnsureInitializedForHotkey();
+            LogCrash(ex);
+            System.Windows.MessageBox.Show(
+                $"Spotify Ducker encountered an error while starting:\n\n{ex.Message}\n\nDetails saved to %AppData%\\SpotifyDucker\\crash.log",
+                "Spotify Ducker Startup Error",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            ExitApplication();
+        }
+    }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        LogCrash(e.Exception);
+        System.Windows.MessageBox.Show(
+            $"Spotify Ducker encountered an error:\n\n{e.Exception.Message}\n\nDetails saved to %AppData%\\SpotifyDucker\\crash.log",
+            "Spotify Ducker Error",
+            MessageBoxButton.OK,
+            MessageBoxImage.Error);
+        e.Handled = true;
+        ExitApplication();
+    }
+
+    private void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        if (e.ExceptionObject is Exception ex)
+        {
+            LogCrash(ex);
+        }
+        CleanupAndRestore();
+    }
+
+    private static void LogCrash(Exception ex)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppSettings.SettingsDirectory);
+            string logPath = Path.Combine(AppSettings.SettingsDirectory, "crash.log");
+            File.AppendAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {ex}\n\n");
+        }
+        catch
+        {
         }
     }
 

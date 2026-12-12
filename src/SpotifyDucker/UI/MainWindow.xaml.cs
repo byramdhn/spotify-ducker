@@ -36,10 +36,12 @@ public partial class MainWindow : Window
 
     public MainWindow(DuckerEngine engine, TrayIconService trayIcon, Action exitAction)
     {
-        InitializeComponent();
         _engine = engine;
         _trayIcon = trayIcon;
         _exitAction = exitAction;
+        _isSyncingUi = true;
+
+        InitializeComponent();
 
         CustomAppInput.TextChanged += (_, _) =>
         {
@@ -263,6 +265,7 @@ public partial class MainWindow : Window
 
     private void UpdateThresholdMarkerPosition()
     {
+        if (_engine is null || EditorMeterContainer is null || ThresholdMarker is null) return;
         double width = EditorMeterContainer.ActualWidth;
         if (width <= 0) return;
         double scaledThreshold = ScalePeakForMeter(_engine.Settings.AudioThreshold);
@@ -529,7 +532,7 @@ public partial class MainWindow : Window
     // Event Handlers
     private void MasterEnableToggle_Changed(object sender, RoutedEventArgs e)
     {
-        if (_isSyncingUi) return;
+        if (_isSyncingUi || _engine is null) return;
         bool enabled = MasterEnableToggle.IsChecked == true;
         _engine.UpdateSettings(s => s.IsEnabled = enabled);
         PowerStateLabel.Text = enabled ? "ACTIVE" : "OFF";
