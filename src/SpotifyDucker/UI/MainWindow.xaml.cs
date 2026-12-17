@@ -658,7 +658,7 @@ public partial class MainWindow : Window
 
     private void RestoreNowBtn_Click(object sender, RoutedEventArgs e)
     {
-        _engine.RestoreSpotifyImmediately(forceFullIfStuck: true);
+        _engine.RestoreSpotifyImmediately(resetToDefault100: true);
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)

@@ -93,6 +93,7 @@ public sealed class DuckerEngine : IDisposable
     public void UpdateSettings(Action<AppSettings> mutator, bool save = true)
     {
         bool restoreNeeded = false;
+        bool resetToDefault100 = false;
         lock (_lock)
         {
             bool wasEnabled = _settings.IsEnabled;
@@ -103,6 +104,7 @@ public sealed class DuckerEngine : IDisposable
             if (wasEnabled && !_settings.IsEnabled)
             {
                 restoreNeeded = true;
+                resetToDefault100 = true;
                 _phase = DuckerPhase.Disabled;
             }
             else if (!wasEnabled && _settings.IsEnabled)
@@ -126,7 +128,7 @@ public sealed class DuckerEngine : IDisposable
 
         if (restoreNeeded)
         {
-            RestoreSpotifyImmediately();
+            RestoreSpotifyImmediately(resetToDefault100: resetToDefault100);
         }
     }
 
@@ -180,24 +182,32 @@ public sealed class DuckerEngine : IDisposable
             _loopTask = null;
         }
 
-        RestoreSpotifyImmediately();
+        RestoreSpotifyImmediately(resetToDefault100: true);
     }
 
-    public void RestoreSpotifyImmediately(bool forceFullIfStuck = false)
+    public void RestoreSpotifyImmediately(bool forceFullIfStuck = false, bool resetToDefault100 = false)
     {
         lock (_lock)
         {
-            if (_pendingRecovery is not null && _pendingRecovery.NormalVolume > _normalVolume)
-            {
-                _normalVolume = _pendingRecovery.NormalVolume;
-            }
-
-            if (forceFullIfStuck && _normalVolume <= (float)_settings.DuckVolume + 0.02f)
+            if (resetToDefault100)
             {
                 _normalVolume = 1.0f;
             }
+            else
+            {
+                if (_pendingRecovery is not null && _pendingRecovery.NormalVolume > _normalVolume)
+                {
+                    _normalVolume = _pendingRecovery.NormalVolume;
+                }
 
-            bool shouldRestoreVol = forceFullIfStuck
+                if (forceFullIfStuck && _normalVolume <= (float)_settings.DuckVolume + 0.02f)
+                {
+                    _normalVolume = 1.0f;
+                }
+            }
+
+            bool shouldRestoreVol = resetToDefault100
+                || forceFullIfStuck
                 || _hasSavedRecovery
                 || _pendingRecovery is not null
                 || _phase is DuckerPhase.DuckingOut or DuckerPhase.Ducked or DuckerPhase.Holding or DuckerPhase.FadingIn or DuckerPhase.Paused;

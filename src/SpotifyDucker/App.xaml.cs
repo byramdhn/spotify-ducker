@@ -15,6 +15,7 @@ public partial class App : System.Windows.Application
 {
     private const string SingleInstanceMutexName = @"Local\SpotifyDucker_SingleInstance_Mutex";
     private Mutex? _singleInstanceMutex;
+    private WatchdogService? _watchdog;
     private DuckerEngine? _engine;
     private TrayIconService? _trayIcon;
     private MainWindow? _mainWindow;
@@ -65,6 +66,8 @@ public partial class App : System.Windows.Application
             _engine.StateUpdated += OnEngineStateUpdated;
 
             SystemEvents.SessionEnding += OnSessionEnding;
+
+            _watchdog = WatchdogService.StartForCurrentProcess();
 
             _engine.Start();
 
@@ -201,6 +204,7 @@ public partial class App : System.Windows.Application
         try { SystemEvents.SessionEnding -= OnSessionEnding; } catch { }
         try { _mainWindow?.PrepareForExit(); } catch { }
         try { _engine?.Dispose(); } catch { }
+        try { _watchdog?.Dispose(); } catch { }
         try { _trayIcon?.Dispose(); } catch { }
         try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
         try { _singleInstanceMutex?.Dispose(); } catch { }

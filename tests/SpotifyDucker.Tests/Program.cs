@@ -114,7 +114,8 @@ internal static class Program
         RunTest("AutoPause pauses Spotify when playing and resumes after hold delay", TestAutoPauseLifecycle);
         RunTest("AutoPause does NOT start Spotify if user had Spotify paused beforehand", TestAutoPauseRespectsManualPause);
         RunTest("FadeAndPause fades down, pauses, then resumes and fades back in", TestFadeAndPauseLifecycle);
-        RunTest("Disabling mid-duck immediately restores Spotify volume and resumes if paused", TestDisableRestoresImmediately);
+        RunTest("Disabling resets Spotify volume to 100% and resumes if paused", TestDisableRestoresImmediately);
+        RunTest("Closing app (StopAndRestore) resets Spotify volume to 100%", TestStopAndRestoreResetsTo100);
         RunTest("Reboot/crash recovery restores Spotify volume automatically when stuck ducked", TestRebootRecoveryWhenIdle);
         RunTest("Reboot recovery while editor already playing avoids spike and restores after", TestRebootRecoveryWhileEditorPlaying);
         RunTest("Spotify closing mid-duck preserves recovery until Spotify reopens", TestSpotifyClosedMidDuckRecoversOnReopen);
@@ -345,7 +346,27 @@ internal static class Program
         Assert(audio.SpotifyVolume < 0.15f, "Should be ducked");
 
         engine.UpdateSettings(s => s.IsEnabled = false, save: false);
-        Assert(Math.Abs(audio.SpotifyVolume - 0.85f) < 0.01f, $"Expected immediate volume restore to 0.85, got {audio.SpotifyVolume}");
+        Assert(Math.Abs(audio.SpotifyVolume - 1.0f) < 0.01f, $"Expected immediate volume reset to 1.00 on disable, got {audio.SpotifyVolume}");
+    }
+
+    private static void TestStopAndRestoreResetsTo100()
+    {
+        var recovery = new InMemoryRecoveryStore();
+        var audio = new FakeAudioBackend { SpotifyVolume = 0.65f };
+        var media = new FakeSpotifyMediaController { IsPlaying = true };
+        var settings = new AppSettings { Mode = DuckerMode.SmoothDuck, DuckVolume = 0.20, FadeOutMs = 50 };
+
+        var engine = new DuckerEngine(audio, media, settings, recovery);
+        engine.Tick(25);
+
+        // Even while ducked, StopAndRestore (closing the app) must reset Spotify to 100%
+        audio.EditorPeak = 0.40f;
+        for (int i = 0; i < 4; i++) engine.Tick(25);
+        Assert(audio.SpotifyVolume < 0.25f, "Should be ducked before close");
+
+        engine.StopAndRestore();
+        Assert(Math.Abs(audio.SpotifyVolume - 1.0f) < 0.01f, $"Expected StopAndRestore to reset Spotify volume to 1.00, got {audio.SpotifyVolume}");
+        Assert(recovery.State is null, "Recovery state should be cleared on clean close");
     }
 
     private static void TestRebootRecoveryWhenIdle()
